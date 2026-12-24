@@ -1,0 +1,193 @@
+# KubeRocketCI (edp-install) values for LOCAL kind testing.
+# Chart: epamedp/edp-install 3.17.0  (verified against the chart's own values.yaml)
+#
+# Stack that comes up with these values:
+#   codebase-operator, cd-pipeline-operator, edp-tekton (pipelines library),
+#   gitfusion, krci-portal (in-cluster). Gerrit stays off.
+# Argo CD, a container registry, and GitLab are added in later phases.
+
+global:
+  # kubernetes (not openshift)
+  platform: "kubernetes"
+  # Wildcard DNS -> every ingress host becomes <name>.127.0.0.1.nip.io and
+  # resolves to localhost, where the kind NGINX ingress listens on 80/443.
+  dnsWildCard: "127.0.0.1.nip.io"
+
+  # Git providers the platform manages. Default github for milestone 1; we switch
+  # to gitlab in the git phase (scripts/gitlab.sh).
+  gitProviders:
+    - gitlab
+
+  # Container registry used by build pipelines to push images. We reuse the
+  # self-hosted GitLab Container Registry (on :5050). KRCI has no "gitlab" type,
+  # so we declare it as a generic private registry ("harbor"): kaniko just pushes
+  # to <url>/<space>/<codebase>. With space=krci that maps to each codebase's own
+  # GitLab project registry (krci/<codebase>). Requires `make gitlab` first.
+  dockerRegistry:
+    type: "harbor"
+    url: "gitlab.127.0.0.1.nip.io:5050"
+    space: "krci"
+
+# edp-tekton (pipelines library) configuration.
+edp-tekton:
+  # The Tekton Reporter publishes review-pipeline reports as MR comments over the
+  # GitLab HTTPS API, so it needs the self-signed CA like gitfusion does — without
+  # it every publish fails x509 "unknown authority" and MRs get no report comment.
+  # Same declarative mount of cm `gitlab-ca` (created by scripts/gitlab-up.sh) into
+  # /etc/ssl/certs, which Go scans on top of the system bundle.
+  reporter:
+    # Publish the tail of failed steps in the MR report comment (and grant the
+    # reporter pods/log access). Off in the chart because pipeline output can carry
+    # secrets; on here because this is a throwaway local testbed and that log tail
+    # is the fastest way to see why a review pipeline failed.
+    logsReporting: true
+    extraVolumes:
+      - name: gitlab-ca
+        configMap:
+          name: gitlab-ca
+    extraVolumeMounts:
+      - name: gitlab-ca
+        mountPath: /etc/ssl/certs/gitlab-ca.crt
+        subPath: gitlab-ca.crt
+        readOnly: true
+
+  # Tell the kaniko build task that the registry uses a custom (self-signed) cert.
+  # Flips `custom_certs=true` and mounts the CA at /kaniko/.custom-certs/ca.crt from
+  # secret `custom-ca-certificates` (key ca.crt), created by scripts/gitlab-up.sh.
+  # Without it, kaniko push fails TLS verification.
+  kaniko:
+    customCert: true
+
+  # Package-registry settings ConfigMaps: point the chart at OUR names instead of the
+  # stock custom-*-settings (which target Sonatype Nexus; this testbed has none). The
+  # cm-*-settings templates only render while the value still equals the stock name, so
+  # renaming stops the chart from rendering AND owning them — manifests/gitlab-*-settings
+  # .yaml are then plain applies in scripts/gitlab-integrate.sh, with no Helm SSA tug of
+  # war. The maven/npm tasks mount whatever these values name; the python task hardcodes
+  # its ConfigMap name upstream, so its patched copy carries the name instead and
+  # pythonConfigMap here only suppresses the stock object. See docs/registry-integration.md.
+  tekton:
+    configs:
+      mavenConfigMap: "gitlab-maven-settings"
+      npmConfigMap: "gitlab-npm-settings"
+      pythonConfigMap: "gitlab-python-settings"
+
+  # python3.13 is off in the chart, and it is the only python resource that ships LIBRARY
+  # pipelines (flask/fastapi are application-only) — so without this a python library
+  # codebase cannot build or publish at all. NB the values key is spelled python3.13 while
+  # the Codebase field must be `framework: python-3.13`, which is also the scaffold
+  # template name (epmd-edp/python-python-python-3.13).
+  pipelines:
+    deployableResources:
+      python:
+        python3.13: true
+
+  # DECLARATIVE GitServer: the chart renders the GitServer CR + EventListener
+  # (edp-gitlab) + its Ingress (event-listener-gitlab) from this map — replacing
+  # the imperative `kubectl apply GitServer` + EL-readiness polling. It references
+  # the `ci-gitlab` secret (token/id_rsa/secretString) which scripts/gitlab-up.sh
+  # creates BEFORE this chart installs, so the GitServer connects on first reconcile.
+  # The operator does not create a duplicate EL (it defers when one already exists).
+  gitServers:
+    gitlab:
+      gitProvider: gitlab
+      host: gitlab.127.0.0.1.nip.io
+      gitUser: git
+      httpsPort: 443
+      sshPort: 32222
+      nameSshKeySecret: ci-gitlab
+      webhook:
+        skipWebhookSSLVerification: true
+      eventListener:
+        enabled: true
+        ingress:
+          enabled: true
+
+# gitfusion serves the Portal's git-provider operations (repository discovery,
+# branch/PR listing) via a REST API on :8080. The in-cluster Portal reaches it at
+# gitfusion.krci:8080; this ingress also exposes it at a stable nip.io URL for
+# off-cluster access (GITFUSION_URL in the Portal .env — see `make status`). Plain
+# HTTP (the service is HTTP; auth is the kube token the Portal forwards).
+gitfusion:
+  ingress:
+    enabled: true
+    className: nginx
+    hosts:
+      - host: gitfusion.127.0.0.1.nip.io
+        paths:
+          - path: /
+            pathType: Prefix
+  # Trust the GitLab self-signed CA. gitfusion reaches GitLab over HTTPS with the
+  # self-signed cert, so without this its discovery calls fail x509 "unknown
+  # authority" (the symptom: Portal shows no repos). Declarative mount of cm
+  # `gitlab-ca` (created by scripts/gitlab-up.sh BEFORE this chart installs) at
+  # /etc/ssl/certs/gitlab-ca.crt — Go scans that dir on top of the system bundle, so
+  # public CAs still work. Applied at `make krci` time, so gitfusion trusts the CA on
+  # first start (no post-install patch / restart). Same CA the codebase-operator gets.
+  volumes:
+    - name: gitlab-ca
+      configMap:
+        name: gitlab-ca
+  volumeMounts:
+    - name: gitlab-ca
+      mountPath: /etc/ssl/certs/gitlab-ca.crt
+      subPath: gitlab-ca.crt
+      readOnly: true
+
+# We are NOT using External Secrets Operator locally. Disable it AND the
+# install-secret management so the chart does not create ExternalSecret objects
+# that would never resolve (no AWS/SecretStore in a kind cluster).
+externalSecrets:
+  enabled: false
+  manageEDPInstallSecrets: false
+
+# In-cluster Portal (edp-install subchart krci-portal 0.11.0). OIDC is disabled
+# (empty issuer below), so the login screen is ServiceAccount-token only — sign in
+# with the token from `make token`. configEnv overrides only the endpoints the chart
+# placeholders don't resolve to; the rest keep chart defaults via deep merge.
+krci-portal:
+  enabled: true
+
+  configEnv:
+    # No OIDC issuer in kind. An empty issuer flips the server's oidcEnabled off,
+    # which hides all SSO controls and makes the login screen ServiceAccount-token
+    # only (mint one with `make token`). Overrides the chart's example-issuer default.
+    OIDC_ISSUER_URL: ""
+    PORTAL_URL: https://portal.127.0.0.1.nip.io
+    TEKTON_RESULTS_URL: http://tekton-results-api-service.tekton-pipelines.svc:8080
+    SONAR_HOST_URL: http://sonar.sonar:9000          # in-cluster API endpoint
+    SONAR_WEB_URL: https://sonar.127.0.0.1.nip.io    # public ingress for browser links (https-only)
+    PROMETHEUS_URL: http://prometheus-kube-prometheus-prometheus.monitoring.svc:9090
+    # Dependency-Track (make deptrack); DEPENDENCY_TRACK_API_KEY: make deptrack-integrate (krci-portal-secret).
+    DEPENDENCY_TRACK_URL: http://deptrack-api-server.dependency-track:8080   # in-cluster API endpoint
+    DEPENDENCY_TRACK_WEB_URL: https://deptrack.127.0.0.1.nip.io             # public ingress for browser links
+    # DefectDojo (make defectdojo); DEFECTDOJO_TOKEN: make defectdojo-integrate (krci-portal-secret).
+    # Product Type: chart default KubeRocketCI (DEFECTDOJO_PRODUCT_TYPE).
+    DEFECTDOJO_URL: http://defectdojo-django.defectdojo         # in-cluster API endpoint
+    DEFECTDOJO_WEB_URL: http://defectdojo.127.0.0.1.nip.io      # public ingress for browser links
+    # Agent mode: Agent Substrate gRPC API (in-cluster). Access: make substrate-portal (namespace
+    # label + global viewer). Unreachable without make substrate.
+    AGENT_SUBSTRATE_URL: https://api.ate-system.svc:443
+
+  # The chart renders envFrom from extraEnvFrom only (no auto-mount of portal-config), so
+  # configEnv reaches the pod via this configMapRef; secretRef adds the sensitive env.
+  extraEnvFrom:
+    - configMapRef:
+        name: portal-config
+    - secretRef:
+        name: krci-portal-secret
+
+  ingress:
+    enabled: true
+    className: nginx
+    # The session cookie is Secure and PORTAL_URL is the https origin, so a session
+    # can never be established over plain http (login succeeds, cookie is dropped,
+    # the UI bounces back to session-expired). Force http -> https at the ingress.
+    annotations:
+      nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    dnsWildcard: "127.0.0.1.nip.io"
+    hosts:
+      - host: portal.127.0.0.1.nip.io
+        paths:
+          - path: /
+            pathType: Prefix

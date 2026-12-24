@@ -1,0 +1,16 @@
+.*.log
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
+__pycache__/
+.cache/
+.env
+.env.*
+!.env.example
+*.kubeconfig
+*.pem
+*.key
+*.p12
+*.pfx
+*.token
+secrets/
+credentials/
